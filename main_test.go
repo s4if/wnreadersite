@@ -685,3 +685,88 @@ func TestScanPagesSortsNaturally(t *testing.T) {
 		t.Errorf("page order = %v, want %v", names, wantNames)
 	}
 }
+
+// renderMarkdown runs the same preprocessing + conversion pipeline as
+// handlePage: quote escaping, hard-break injection, then parse and render.
+func renderMarkdown(t *testing.T, src string) string {
+	t.Helper()
+	cooked := hardBreakAll(escapeBoardQuotes([]byte(src)))
+	doc := mdParser.Parse(cooked)
+	var buf bytes.Buffer
+	if err := mdRenderer.Render(&buf, cooked, doc); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
+// TestMarkdownPreprocessing checks the preprocessing passes applied before
+// markdown conversion: single newlines must become hard breaks so prose
+// without blank lines keeps its line structure, blank lines must still
+// separate paragraphs, and '>' must stay literal text instead of becoming
+// a blockquote.
+func TestMarkdownPreprocessing(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "single newlines become br",
+			src:  "line one\nline two\nline three\n",
+			want: "<p>line one<br>\nline two<br>\nline three</p>\n",
+		},
+		{
+			name: "blank lines still separate paragraphs",
+			src:  "para A line1\npara A line2\n\npara B line1\npara B line2\n",
+			want: "<p>para A line1<br>\npara A line2</p>\n<p>para B line1<br>\npara B line2</p>\n",
+		},
+		{
+			name: "board quotes stay literal text",
+			src:  ">>1 quoted line\nnext line\n",
+			want: "<p>&gt;&gt;1 quoted line<br>\nnext line</p>\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := renderMarkdown(t, tt.src); got != tt.want {
+				t.Errorf("render = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestProjectIndexAccordionState checks that chapter groups render as
+// native <details> accordions and that only the newest group (last in
+// reading order) starts expanded.
+func TestProjectIndexAccordionState(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, "alpha", map[string]string{
+		"Chapter 1/01.txt": "One\n",
+		"Chapter 2/01.txt": "Two\n",
+	})
+	s := buildServer(t, root)
+
+	response := do(s, "/alpha/")
+	if response.Code != 200 {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+	body := response.Body.String()
+
+	const closedTag = `<details class="chapter-group">`
+	const openTag = `<details class="chapter-group" open>`
+	if n := strings.Count(body, closedTag); n != 1 {
+		t.Errorf("folded groups = %d, want 1:\n%s", n, body)
+	}
+	if n := strings.Count(body, openTag); n != 1 {
+		t.Errorf("expanded groups = %d, want 1:\n%s", n, body)
+	}
+
+	// The expanded group must be the latest one, not the first.
+	open := strings.Index(body, openTag)
+	first := strings.Index(body, "Chapter 1")
+	latest := strings.Index(body, "Chapter 2")
+	if open < 0 || open < first || open > latest {
+		t.Errorf("expanded accordion is not the latest group (open at %d, Chapter 1 at %d, Chapter 2 at %d)", open, first, latest)
+	}
+}

@@ -10,17 +10,19 @@
   {{if .Chapters}}
   <div class="chapter-list">
     {{range .Chapters}}{{$folder := .Folder}}
-    <section class="chapter-group">
-      <h2>
-        {{$folder}}
-        <small class="chapter-group__count">{{len .Pages}} pages</small>
-      </h2>
+    <details class="chapter-group"{{if eq $folder $.LatestFolder}} open{{end}}>
+      <summary>
+        <h2>
+          {{$folder}}
+          <small class="chapter-group__count">{{len .Pages}} pages</small>
+        </h2>
+      </summary>
       <ul class="page-list">
         {{range .Pages}}
         <li><a href="/{{esc $.ProjectSlug}}/{{esc $folder}}/{{esc .Name}}">{{.Title}}</a></li>
         {{end}}
       </ul>
-    </section>
+    </details>
     {{end}}
   </div>
   {{else}}

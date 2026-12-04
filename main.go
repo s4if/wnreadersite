@@ -80,17 +80,18 @@ type project struct {
 }
 
 type viewData struct {
-	Title       string        // full <title> text
-	SiteTitle   string        // library title shown in the header
-	ProjectSlug string        // project directory name; "" on the home page
-	Author      string        // series author shown on the index ("-" when unknown)
-	Description string        // series blurb shown on the index ("-" when unset)
-	H1          string        // card heading (page only)
-	Body        template.HTML // rendered markdown (page only)
-	Prev        *pageRef
-	Next        *pageRef
-	Chapters    []chapter  // index only
-	Projects    []*project // home only
+	Title        string        // full <title> text
+	SiteTitle    string        // library title shown in the header
+	ProjectSlug  string        // project directory name; "" on the home page
+	Author       string        // series author shown on the index ("-" when unknown)
+	Description  string        // series blurb shown on the index ("-" when unset)
+	H1           string        // card heading (page only)
+	Body         template.HTML // rendered markdown (page only)
+	Prev         *pageRef
+	Next         *pageRef
+	Chapters     []chapter  // index only
+	LatestFolder string     // index only: newest chapter group, rendered open
+	Projects     []*project // home only
 }
 
 // webAssets are compiled into the executable at build time, including the
@@ -145,6 +146,18 @@ var mdRenderer = goldmarkhtml.New(
 // The translated files contain no raw HTML, so a global replace is safe.
 func escapeBoardQuotes(src []byte) []byte {
 	return bytes.ReplaceAll(src, []byte(">"), []byte("&gt;"))
+}
+
+// hardBreakAll appends two spaces to the end of every line so that each
+// single newline renders as a hard line break (<br>) instead of a soft
+// break (which browsers display as a plain space).
+//
+// The source files are prose, not proper markdown: paragraphs are separated
+// by single newlines, so without this every paragraph collapses into one
+// <p>. Lines that are blank apart from the injected spaces are still blank
+// per CommonMark, so blank-line paragraph breaks are unaffected.
+func hardBreakAll(src []byte) []byte {
+	return bytes.ReplaceAll(src, []byte("\n"), []byte("  \n"))
 }
 
 // library is one immutable snapshot of the whole collection, replaced whole
@@ -547,13 +560,20 @@ func (s *server) handleProjectIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// The newest chapter group is the last one in reading order; the index
+	// renders it expanded while older groups start folded.
+	latest := ""
+	if len(p.Chapters) > 0 {
+		latest = p.Chapters[len(p.Chapters)-1].Folder
+	}
 	data := viewData{
-		Title:       p.Title,
-		SiteTitle:   s.siteTitle,
-		ProjectSlug: p.Slug,
-		Author:      p.Author,
-		Description: p.Description,
-		Chapters:    p.Chapters,
+		Title:        p.Title,
+		SiteTitle:    s.siteTitle,
+		ProjectSlug:  p.Slug,
+		Author:       p.Author,
+		Description:  p.Description,
+		Chapters:     p.Chapters,
+		LatestFolder: latest,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := indexTmpl.Execute(w, data); err != nil {
@@ -588,7 +608,7 @@ func (s *server) handlePage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	src := escapeBoardQuotes(raw)
+	src := hardBreakAll(escapeBoardQuotes(raw))
 	doc := mdParser.Parse(src)
 	var buf bytes.Buffer
 	if err := mdRenderer.Render(&buf, src, doc); err != nil {

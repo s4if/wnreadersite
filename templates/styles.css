@@ -124,12 +124,20 @@ article > header h1 {
   margin-top: 0.5rem;
 }
 
+/* Chapter groups are native <details> accordions; Pico supplies the toggle
+   chevron and the open-state summary color. Pico's own margin-bottom is
+   neutralized so group spacing comes from the sibling rule alone. */
+.chapter-group {
+  margin-bottom: 0;
+}
+
 .chapter-group + .chapter-group {
   margin-top: 2rem;
 }
 
-.chapter-group h2 {
-  margin-bottom: 0.5rem;
+.chapter-group summary h2 {
+  display: inline;
+  margin: 0;
   overflow-wrap: anywhere;
 }
 
