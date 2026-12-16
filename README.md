@@ -6,6 +6,11 @@ The library root is the directory holding the project folders, set with
 subdirectory of it that contains a pages folder and a `wnreader.toml` is
 served as a project.
 
+Chapter files are trusted content: they are rendered as markdown with raw
+HTML passed through, without sanitization. Only serve files you trust
+(e.g. your own translations) — never point the server at files from an
+untrusted source.
+
 ## Adding a series
 
 Create a subfolder in the library root containing the translated pages
@@ -37,14 +42,23 @@ restart, either trigger re-scans it:
     systemctl reload wnreader
 
 The curl hits the reload endpoint: a separate listener bound to loopback
-only (`-admin 127.0.0.1:5501`; pass `-admin ""` to disable). It is never
-reachable through a reverse proxy, so a local git hook can call it without
+only (`-admin 127.0.0.1:5501`; pass `-admin ""` to disable). Only loopback
+addresses are accepted for `-admin` (`127.0.0.1`, `::1`, or `localhost`) —
+a non-loopback value is refused at startup and the server continues
+without the endpoint, so it can never be reached from another device or
+through a reverse proxy. A local git hook can therefore call it without
 sudo even when the server runs as root behind nginx. The `systemctl` path
 sends SIGHUP to the process and needs sufficient privileges (root, or a
 sudo/polkit rule for your user).
 
 A failed re-scan keeps serving the previous content. Renaming a series'
 `wnreader.toml` away and re-scanning takes it offline, same as before.
+
+Stopping the server with SIGINT or SIGTERM (e.g. `systemctl stop`, Ctrl-C)
+shuts both listeners down gracefully: in-flight requests are drained for
+up to 15 seconds before the process exits, so a restart never cuts a page
+load in progress. SIGHUP remains the reload trigger above and does not
+stop the server.
 
 ### Automatic reload on git pull
 

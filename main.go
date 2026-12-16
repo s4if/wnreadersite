@@ -16,6 +16,9 @@
 //	        (-admin, default 127.0.0.1:5501, "" disables) — e.g. from a git
 //	        post-merge hook after pulling new chapters. A failed rescan
 //	        keeps serving the previous snapshot.
+//	stop:    SIGINT/SIGTERM shut both listeners down gracefully, draining
+//	        in-flight requests for up to shutdownTimeout before exiting,
+//	        so a restart never cuts a page load in progress.
 //
 // The library root is the directory holding the project folders, set with
 // -rootdir (default: the folder containing the executable). Every direct
@@ -28,6 +31,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"embed"
 	"errors"
 	"flag"
@@ -116,6 +120,9 @@ var pageTmpl = template.Must(template.New("base.html").Funcs(tmplFuncs).ParseFS(
 // (tables, fenced code, footnotes, definition lists) plus a few GFM niceties.
 // goldmark v2 splits extensions into a parser half and an HTML renderer half;
 // WithUnsafe passes raw HTML through, matching python-markdown's behaviour.
+// Chapter files are fully trusted operator content (the operator's own
+// translations), so raw HTML is rendered as written and deliberately not
+// sanitized; never serve files from an untrusted source through this.
 var mdParser = parser.New(
 	parser.WithExtensions(
 		extension.TableParser,
@@ -477,12 +484,38 @@ func (s *server) watchSIGHUP() {
 	}
 }
 
+// loopbackListenAddr validates an -admin value and returns the address to
+// bind. Only loopback destinations are accepted — an IP literal for which
+// IsLoopback reports true (127.0.0.1, ::1, …) or "localhost" (normalized to
+// 127.0.0.1) — so the unauthenticated reload endpoint can never be bound to
+// a reachable interface by configuration mistake. Hostnames other than
+// localhost are rejected rather than resolved: resolution could return a
+// non-loopback address, and there is no local-only reason to allow them.
+func loopbackListenAddr(admin string) (string, error) {
+	host, port, err := net.SplitHostPort(admin)
+	if err != nil {
+		return "", fmt.Errorf("invalid -admin address %q: %w", admin, err)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return net.JoinHostPort("127.0.0.1", port), nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", fmt.Errorf("-admin %q: only loopback addresses are allowed (use 127.0.0.1:%s)", admin, port)
+	}
+	if !ip.IsLoopback() {
+		return "", fmt.Errorf("-admin %q: %s is not a loopback address; the reload endpoint is local-only (use 127.0.0.1:%s)", admin, ip, port)
+	}
+	return net.JoinHostPort(ip.String(), port), nil
+}
+
 // adminRoutes builds the routing table for the loopback-only admin
 // listener. It is a separate listener from the public one so the reload
 // route can never be reached through a reverse proxy: a proxy on the same
 // host connects from 127.0.0.1, which would make an address check on the
-// main listener meaningless. A local user poking /reload is harmless —
-// rescans are read-only, cheap, and serialized.
+// main listener meaningless. Binding is restricted to loopback by
+// loopbackListenAddr, so no other device can reach it. A local user poking
+// /reload is harmless — rescans are read-only, cheap, and serialized.
 func (s *server) adminRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, _ *http.Request) {
@@ -617,27 +650,33 @@ func (s *server) handlePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Heading uses the page's extracted title (its first non-empty line,
+	// resolved at scan time) rather than the bare filename; pages scanned
+	// without a title already fall back to the filename there. A page
+	// added after the last scan is not in p.Pages and keeps the filename.
+	pageTitle := name
 	data := viewData{
-		Title:       fmt.Sprintf("%s · %s — %s", folder, name, p.Title),
 		SiteTitle:   s.siteTitle,
 		ProjectSlug: p.Slug,
-		H1:          fmt.Sprintf("%s · %s", folder, name),
 		Body:        template.HTML(buf.String()),
 	}
 	// Prev/next navigation is scoped to this project's own pages.
-	if len(p.Pages) > 0 {
-		for i := range p.Pages {
-			if p.Pages[i].Folder == folder && p.Pages[i].Name == name {
-				if i > 0 {
-					data.Prev = &p.Pages[i-1]
-				}
-				if i < len(p.Pages)-1 {
-					data.Next = &p.Pages[i+1]
-				}
-				break
+	for i := range p.Pages {
+		if p.Pages[i].Folder == folder && p.Pages[i].Name == name {
+			if p.Pages[i].Title != "" {
+				pageTitle = p.Pages[i].Title
 			}
+			if i > 0 {
+				data.Prev = &p.Pages[i-1]
+			}
+			if i < len(p.Pages)-1 {
+				data.Next = &p.Pages[i+1]
+			}
+			break
 		}
 	}
+	data.Title = fmt.Sprintf("%s · %s — %s", folder, pageTitle, p.Title)
+	data.H1 = fmt.Sprintf("%s · %s", folder, pageTitle)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := pageTmpl.Execute(w, data); err != nil {
@@ -707,6 +746,89 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// shutdownTimeout bounds how long graceful shutdown waits for in-flight
+// requests to finish after SIGINT/SIGTERM. Page renders take milliseconds,
+// but an admin POST /reload arriving just before the signal may be
+// mid-rescan; 15s lets that finish while staying well under systemd's
+// default TimeoutStopSec (90s) before it escalates to SIGKILL.
+const shutdownTimeout = 15 * time.Second
+
+// serveUntilShutdown serves srv on srvLn — and adminSrv on adminLn when both
+// are non-nil — until ctx is cancelled (SIGINT/SIGTERM in main) or the
+// public server fails on its own.
+//
+// On ctx cancellation both servers are shut down concurrently (each gets
+// the full drain timeout): listeners close immediately, in-flight requests
+// are allowed to complete, and the public server's Serve error
+// (ErrServerClosed) is drained before returning. A public-server failure
+// is returned as-is after shutting the admin server down; a clean drain
+// returns nil, a drain that exceeds drainTimeout returns the shutdown
+// error wrapped for context. An admin-server runtime error is only logged
+// — as before, it never takes the public site down.
+func serveUntilShutdown(ctx context.Context, srv *http.Server, srvLn net.Listener, adminSrv *http.Server, adminLn net.Listener, drainTimeout time.Duration) error {
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(srvLn) }()
+
+	var adminDone chan struct{}
+	if adminSrv != nil && adminLn != nil {
+		adminDone = make(chan struct{})
+		go func() {
+			defer close(adminDone)
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("wnreadersite: admin listener: %v", err)
+			}
+		}()
+	}
+
+	// shutdownAll closes both listeners and waits for in-flight handlers
+	// to drain, concurrently so one slow server cannot starve the other's
+	// timeout. It also waits for the admin Serve goroutine to exit.
+	shutdownAll := func() error {
+		servers := []*http.Server{srv}
+		if adminSrv != nil {
+			servers = append(servers, adminSrv)
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		defer cancel()
+		errCh := make(chan error, len(servers))
+		for _, s := range servers {
+			go func(s *http.Server) { errCh <- s.Shutdown(shutdownCtx) }(s)
+		}
+		var firstErr error
+		for range servers {
+			if err := <-errCh; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if adminDone != nil {
+			<-adminDone
+		}
+		return firstErr
+	}
+
+	select {
+	case <-ctx.Done():
+		log.Printf("wnreadersite: shutdown signal received, draining in-flight requests (up to %s)", drainTimeout)
+		err := shutdownAll()
+		<-serveErr // public Serve returns once its listener is closed
+		if err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		log.Printf("wnreadersite: shut down cleanly")
+		return nil
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			// Serve ended without ctx cancellation (only possible if a
+			// listener was closed externally); treat as a clean stop
+			// after shutting the admin server down.
+			_ = shutdownAll()
+			return nil
+		}
+		_ = shutdownAll()
+		return err
+	}
+}
+
 func main() {
 	var (
 		addr    = flag.String("addr", "0.0.0.0", "address to listen on (0.0.0.0 = all interfaces)")
@@ -715,7 +837,7 @@ func main() {
 		dir     = flag.String("dir", "en", `pages subfolder each project must contain ("{project}/{dir}" structure)`)
 		ext     = flag.String("ext", "", `fallback translated file extension, e.g. ".txt" or ".md" (default: "ext" in a project's wnreader.toml, else .txt)`)
 		rootdir = flag.String("rootdir", "", `library root directory containing the project folders (default: the folder containing the executable)`)
-		admin   = flag.String("admin", "127.0.0.1:5501", `loopback address of the reload endpoint ("addr:port"; POST /reload re-scans the library; "" disables it)`)
+		admin   = flag.String("admin", "127.0.0.1:5501", `loopback address of the reload endpoint ("addr:port", loopback only — non-loopback values are refused; POST /reload re-scans the library; "" disables it)`)
 	)
 	flag.Parse()
 
@@ -767,33 +889,54 @@ func main() {
 	// clash is reported at startup, but a failure never takes the public
 	// site down — a git hook's curl just fails visibly instead.
 	go s.watchSIGHUP()
+
+	// The admin listener binds synchronously (so a port clash or a refused
+	// non-loopback value is reported at startup) but is served by
+	// serveUntilShutdown below, which owns its lifecycle alongside the
+	// public server. Serving here would leave no handle to shut it down.
+	var adminSrv *http.Server
+	var adminLn net.Listener
 	if *admin != "" {
-		ln, err := net.Listen("tcp", *admin)
+		// Enforce loopback before binding: a non-loopback -admin value is
+		// refused (and logged) rather than listened on, so the endpoint
+		// stays reachable only from this host. Like a port clash, this
+		// never takes the public site down.
+		listenAdmin, err := loopbackListenAddr(*admin)
 		if err != nil {
-			log.Printf("wnreadersite: admin listener on %s: %v (continuing without the reload endpoint)", *admin, err)
+			log.Printf("wnreadersite: %v (continuing without the reload endpoint)", err)
+		} else if ln, err := net.Listen("tcp", listenAdmin); err != nil {
+			log.Printf("wnreadersite: admin listener on %s: %v (continuing without the reload endpoint)", listenAdmin, err)
 		} else {
-			adminSrv := &http.Server{Handler: s.adminRoutes(), ReadHeaderTimeout: 10 * time.Second}
-			go func() {
-				if err := adminSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					log.Printf("wnreadersite: admin listener: %v", err)
-				}
-			}()
+			adminLn = ln
+			adminSrv = &http.Server{Handler: s.adminRoutes(), ReadHeaderTimeout: 10 * time.Second}
 			log.Printf("wnreadersite: reload endpoint on http://%s/reload (POST)", ln.Addr())
 		}
 	}
 
 	listenAddr := fmt.Sprintf("%s:%d", *addr, *port)
 	log.Printf("wnreadersite: %d projects in %s", len(projects), rootDir)
-	log.Printf("wnreadersite: \"%s\" listening on http://%s", s.siteTitle, listenAddr)
+	// Bind the public listener synchronously too, so a port clash is fatal
+	// at startup exactly as ListenAndServe reported it before; serving
+	// itself happens in serveUntilShutdown.
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("wnreadersite: %v", err)
+	}
+	log.Printf("wnreadersite: \"%s\" listening on http://%s", s.siteTitle, ln.Addr())
 	srv := &http.Server{
-		Addr:              listenAddr,
+		Addr:              ln.Addr().String(),
 		Handler:           securityHeaders(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	if err := srv.ListenAndServe(); err != nil {
+
+	// SIGINT/SIGTERM (Ctrl-C, `systemctl stop`) trigger a graceful drain;
+	// SIGHUP is handled separately by watchSIGHUP and is not in this list.
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := serveUntilShutdown(sigCtx, srv, ln, adminSrv, adminLn, shutdownTimeout); err != nil {
 		log.Fatalf("wnreadersite: %v", err)
 	}
 }

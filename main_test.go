@@ -2,13 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // writeProject creates a minimal project under root: a "{slug}/en" folder
@@ -361,6 +367,196 @@ func TestAdminReloadEndpoint(t *testing.T) {
 	}
 }
 
+// TestLoopbackListenAddr checks that the -admin value is restricted to
+// loopback destinations, so the reload endpoint can never be bound to an
+// externally reachable interface.
+func TestLoopbackListenAddr(t *testing.T) {
+	accepted := map[string]string{
+		"127.0.0.1:5501": "127.0.0.1:5501",
+		"localhost:5501": "127.0.0.1:5501",
+		"[::1]:5501":     "[::1]:5501",
+		"127.0.0.2:5501": "127.0.0.2:5501",
+	}
+	for in, want := range accepted {
+		got, err := loopbackListenAddr(in)
+		if err != nil {
+			t.Errorf("loopbackListenAddr(%q) = error %v, want %q", in, err, want)
+		} else if got != want {
+			t.Errorf("loopbackListenAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	rejected := []string{
+		"0.0.0.0:5501",        // all interfaces
+		"[::]:5501",           // all IPv6 interfaces
+		"192.168.1.10:5501",   // LAN address
+		"203.0.113.10:5501",   // public address
+		"example.com:5501",    // hostname (must not be resolved)
+		"wnreader.local:5501", // mDNS hostname
+		":5501",               // empty host = all interfaces
+		"127.0.0.1",           // missing port
+		"",                    // empty
+	}
+	for _, in := range rejected {
+		if got, err := loopbackListenAddr(in); err == nil {
+			t.Errorf("loopbackListenAddr(%q) = %q, want error", in, got)
+		}
+	}
+}
+
+// loopbackListener binds an ephemeral loopback port for shutdown tests.
+// The cleanup close is a backstop only; serveUntilShutdown owns the listener
+// (and closes it) in the tests that use it.
+func loopbackListener(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln
+}
+
+// TestGracefulShutdownDrainsInFlightRequest cancels the shutdown context
+// while a request is blocked in its handler: shutdown must wait for the
+// handler to finish (the client still gets its full response), then close
+// both the public and admin listeners and return nil.
+func TestGracefulShutdownDrainsInFlightRequest(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		once.Do(func() { close(entered) })
+		<-release
+		_, _ = w.Write([]byte("done"))
+	})}
+	ln := loopbackListener(t)
+	adminSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("admin"))
+	})}
+	adminLn := loopbackListener(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- serveUntilShutdown(ctx, srv, ln, adminSrv, adminLn, 5*time.Second) }()
+
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	clientDone := make(chan result, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			clientDone <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		clientDone <- result{status: resp.StatusCode, body: string(b), err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never entered")
+	}
+
+	// Trigger shutdown while the handler is blocked: it must not return
+	// (or cut the request) until the handler finishes.
+	cancel()
+	select {
+	case err := <-serveDone:
+		t.Fatalf("serveUntilShutdown returned %v while a request was in flight", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+
+	select {
+	case res := <-clientDone:
+		if res.err != nil || res.status != http.StatusOK || res.body != "done" {
+			t.Errorf("in-flight response = (%d, %q, %v), want (200, \"done\", nil)", res.status, res.body, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight request never completed")
+	}
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Errorf("serveUntilShutdown = %v, want nil after clean drain", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveUntilShutdown never returned after drain")
+	}
+
+	for name, addr := range map[string]string{"public": ln.Addr().String(), "admin": adminLn.Addr().String()} {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			_ = conn.Close()
+			t.Errorf("%s listener %s still accepting after shutdown", name, addr)
+		}
+	}
+}
+
+// TestGracefulShutdownWithNoRequests checks the idle path: cancelling with
+// nothing in flight (and no admin server) returns nil promptly.
+func TestGracefulShutdownWithNoRequests(t *testing.T) {
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})}
+	ln := loopbackListener(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveUntilShutdown(ctx, srv, ln, nil, nil, 5*time.Second) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serveUntilShutdown = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveUntilShutdown never returned")
+	}
+}
+
+// TestServeUntilShutdownPublicFailure checks that a public-server failure
+// (here: its listener closed before serving starts) is returned to the
+// caller and still shuts the admin server down.
+func TestServeUntilShutdownPublicFailure(t *testing.T) {
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})}
+	ln := loopbackListener(t)
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	adminSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})}
+	adminLn := loopbackListener(t)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveUntilShutdown(context.Background(), srv, ln, adminSrv, adminLn, 5*time.Second)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("serveUntilShutdown = nil, want the public serve error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveUntilShutdown never returned after public failure")
+	}
+
+	if conn, err := net.DialTimeout("tcp", adminLn.Addr().String(), time.Second); err == nil {
+		_ = conn.Close()
+		t.Error("admin listener still accepting after public-server failure")
+	}
+}
+
 func TestReloadConcurrentWithRequests(t *testing.T) {
 	// Run only under -race in CI terms — here it always runs, so the race
 	// detector exercises reloads racing with live request handlers.
@@ -532,9 +728,44 @@ func TestHandlePagePrevNextScopedToProject(t *testing.T) {
 		t.Error("first page of bbb links into aaa; prev/next must stay within the project")
 	}
 
-	// Rendered content and title are present.
-	if !strings.Contains(body, "B One") || !strings.Contains(body, "<title>c · 1 — bbb</title>") {
+	// Rendered content and title are present. The <title> and <h1> use the
+	// page's extracted title ("B One", its first line), not the filename.
+	if !strings.Contains(body, "B One") ||
+		!strings.Contains(body, "<title>c · B One — bbb</title>") ||
+		!strings.Contains(body, `<h1 id="page-title">c · B One</h1>`) {
 		t.Errorf("page body/title wrong:\n%s", body)
+	}
+}
+
+// TestHandlePageHeadingUsesExtractedTitle checks that a page whose scan
+// found no title in its first lines falls back to the filename in the
+// <title> and <h1>, exactly as before.
+func TestHandlePageHeadingUsesExtractedTitle(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, "alpha", map[string]string{
+		"Chapter 1/01.txt": "The First Title\nBody\n",
+		"Chapter 1/02.txt": "\n\n\n\n\nToo Late\n", // title beyond the scan window
+	})
+	s := buildServer(t, root)
+
+	body := do(s, "/alpha/Chapter%201/01").Body.String()
+	for _, want := range []string{
+		"<title>Chapter 1 · The First Title — alpha</title>",
+		`<h1 id="page-title">Chapter 1 · The First Title</h1>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q:\n%s", want, body)
+		}
+	}
+
+	body = do(s, "/alpha/Chapter%201/02").Body.String()
+	for _, want := range []string{
+		"<title>Chapter 1 · 02 — alpha</title>",
+		`<h1 id="page-title">Chapter 1 · 02</h1>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fallback page missing %q:\n%s", want, body)
+		}
 	}
 }
 
