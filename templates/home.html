@@ -10,9 +10,9 @@
     {{range .Projects}}
     <li>
       <a class="project-item__title" href="/{{esc .Slug}}/">{{.Title}}</a>
-      <p class="series-byline">by {{.Author}}</p>
+      {{if .Author}}<p class="series-byline">by {{.Author}}</p>{{end}}
       {{if .Blurb}}<p class="series-description">{{.Blurb}}</p>{{end}}
-      <small class="project-item__meta">{{len .Pages}} pages</small>
+      <small class="project-item__meta">{{pagesLabel (len .Pages)}}</small>
     </li>
     {{end}}
   </ul>

@@ -14,7 +14,7 @@
       <summary>
         <h2>
           {{$folder}}
-          <small class="chapter-group__count">{{len .Pages}} pages</small>
+          <small class="chapter-group__count">{{pagesLabel (len .Pages)}}</small>
         </h2>
       </summary>
       <ul class="page-list">
