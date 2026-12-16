@@ -1001,3 +1001,75 @@ func TestProjectIndexAccordionState(t *testing.T) {
 		t.Errorf("expanded accordion is not the latest group (open at %d, Chapter 1 at %d, Chapter 2 at %d)", open, first, latest)
 	}
 }
+
+func TestPagesLabel(t *testing.T) {
+	cases := map[int]string{0: "0 pages", 1: "1 page", 2: "2 pages", 21: "21 pages"}
+	for n, want := range cases {
+		if got := pagesLabel(n); got != want {
+			t.Errorf("pagesLabel(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+// TestUnsetAuthorDescriptionOmitted checks that a series without author or
+// description shows neither a byline nor a blurb (no "-" placeholders), and
+// that a single page is counted as "1 page" on both listings.
+func TestUnsetAuthorDescriptionOmitted(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, "alpha", map[string]string{"c/1.txt": "One\n"})
+	s := buildServer(t, root)
+
+	for name, target := range map[string]string{"home": "/", "index": "/alpha/"} {
+		body := do(s, target).Body.String()
+		if strings.Contains(body, "series-byline") || strings.Contains(body, "series-description") {
+			t.Errorf("%s shows a byline/blurb for unset author/description:\n%s", name, body)
+		}
+		if !strings.Contains(body, "1 page") || strings.Contains(body, "1 pages") {
+			t.Errorf("%s does not use singular \"1 page\":\n%s", name, body)
+		}
+	}
+}
+
+// TestNotFoundIsStyled checks that unknown projects/pages and unmatched
+// paths render the styled 404 page (site chrome, way home, HTML) instead of
+// net/http's plain-text default, and that pages carry an inline favicon so
+// browsers stop requesting /favicon.ico.
+func TestNotFoundIsStyled(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, "alpha", map[string]string{"c/1.txt": "One\n"})
+	s := buildServer(t, root)
+
+	for _, target := range []string{"/nope", "/nope/c/1", "/alpha/c/missing", "/alpha/c/1/extra"} {
+		response := do(s, target)
+		if response.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404", target, response.Code)
+			continue
+		}
+		body := response.Body.String()
+		for _, want := range []string{"Page not found", `class="site-header"`, `href="/"`, `rel="icon"`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: styled 404 missing %q:\n%s", target, want, body)
+			}
+		}
+		if got := response.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+			t.Errorf("%s: Content-Type = %q, want HTML", target, got)
+		}
+	}
+}
+
+// TestReaderScriptOnlyOnPages checks the keyboard-navigation script is
+// loaded on chapter pages only, not on the home or chapter index.
+func TestReaderScriptOnlyOnPages(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, "alpha", map[string]string{"c/1.txt": "One\n"})
+	s := buildServer(t, root)
+
+	for _, target := range []string{"/", "/alpha/"} {
+		if body := do(s, target).Body.String(); strings.Contains(body, "/reader.js") {
+			t.Errorf("%s loads reader.js but has no chapter navigation:\n%s", target, body)
+		}
+	}
+	if body := do(s, "/alpha/c/1").Body.String(); !strings.Contains(body, `<script src="/reader.js" defer></script>`) {
+		t.Errorf("chapter page does not load reader.js:\n%s", body)
+	}
+}

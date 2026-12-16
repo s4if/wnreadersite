@@ -21,7 +21,7 @@
 #series = "Tokyo Dungeon Academy"
 
 # Series author, shown on the chapter index under the title.
-# Default: -
+# Default: empty — the byline is omitted.
 #
 #author = "Some Author"
 
@@ -30,7 +30,7 @@
 # escaping needed, so "quotes" and \backslashes\ pass straight through.
 # The line break directly after the opening ''' is ignored. Uncomment the
 # whole block, including both ''' lines.
-# Default: -
+# Default: empty — the blurb is omitted.
 #
 #description = '''
 #First line of the blurb; a blank line starts a new paragraph.

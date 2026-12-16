@@ -74,8 +74,8 @@ type chapter struct {
 type project struct {
 	Slug        string // directory name under the library root, used in URLs
 	Title       string // series title: "series" in wnreader.toml, else the slug
-	Author      string // series author shown on the index, "-" when unknown
-	Description string // full series blurb shown on the index, "-" when unset
+	Author      string // series author shown on the index; "" when unknown (omitted)
+	Description string // full series blurb shown on the index; "" when unset (omitted)
 	Blurb       string // description capped at blurbMax characters, for the home page listing
 	FileExt     string // extension of translated files, including the dot
 	BaseDir     string // absolute, symlink-resolved path of the pages folder
@@ -87,8 +87,8 @@ type viewData struct {
 	Title        string        // full <title> text
 	SiteTitle    string        // library title shown in the header
 	ProjectSlug  string        // project directory name; "" on the home page
-	Author       string        // series author shown on the index ("-" when unknown)
-	Description  string        // series blurb shown on the index ("-" when unset)
+	Author       string        // series author shown on the index; "" omits the byline
+	Description  string        // series blurb shown on the index; "" omits it
 	H1           string        // card heading (page only)
 	Body         template.HTML // rendered markdown (page only)
 	Prev         *pageRef
@@ -104,7 +104,16 @@ type viewData struct {
 //go:embed templates/*.html templates/*.css templates/*.js templates/pico.LICENSE.md
 var webAssets embed.FS
 
-var tmplFuncs = template.FuncMap{"esc": url.PathEscape}
+var tmplFuncs = template.FuncMap{"esc": url.PathEscape, "pagesLabel": pagesLabel}
+
+// pagesLabel renders a page count with correct pluralization ("1 page",
+// "0 pages", "2 pages") for the home and chapter-index listings.
+func pagesLabel(n int) string {
+	if n == 1 {
+		return "1 page"
+	}
+	return fmt.Sprintf("%d pages", n)
+}
 
 var homeTmpl = template.Must(template.New("base.html").Funcs(tmplFuncs).ParseFS(
 	webAssets, "templates/base.html", "templates/home.html",
@@ -114,6 +123,9 @@ var indexTmpl = template.Must(template.New("base.html").Funcs(tmplFuncs).ParseFS
 ))
 var pageTmpl = template.Must(template.New("base.html").Funcs(tmplFuncs).ParseFS(
 	webAssets, "templates/base.html", "templates/page.html",
+))
+var notFoundTmpl = template.Must(template.New("base.html").Funcs(tmplFuncs).ParseFS(
+	webAssets, "templates/base.html", "templates/404.html",
 ))
 
 // markdown converter — extensions mirror python-markdown's "extra"
@@ -419,13 +431,14 @@ func scanProjects(root, pagesDir, extFallback string) (map[string]*project, []st
 			continue
 		}
 		pages := scanPages(baseDir, fileExt)
-		desc := firstNonEmpty(cfg.Description, "-")
+		// Author and description stay empty when unset so the templates
+		// omit the byline/blurb instead of showing a placeholder.
 		projects[slug] = &project{
 			Slug:        slug,
 			Title:       firstNonEmpty(cfg.Series, slug),
-			Author:      firstNonEmpty(cfg.Author, "-"),
-			Description: desc,
-			Blurb:       truncateDescription(desc, blurbMax),
+			Author:      cfg.Author,
+			Description: cfg.Description,
+			Blurb:       truncateDescription(cfg.Description, blurbMax),
 			FileExt:     fileExt,
 			BaseDir:     baseDir,
 			Pages:       pages,
@@ -559,6 +572,21 @@ func handleScript(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(js)
 }
 
+// handleNotFound renders the styled 404 page used for unknown projects,
+// pages, and (via the catch-all route) any other unmatched GET path, so a
+// dead link still lands inside the site chrome with a way home.
+func (s *server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
+	data := viewData{
+		Title:     fmt.Sprintf("Not found — %s", s.siteTitle),
+		SiteTitle: s.siteTitle,
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	if err := notFoundTmpl.Execute(w, data); err != nil {
+		log.Printf("not found render: %v", err)
+	}
+}
+
 func (s *server) handleHome(w http.ResponseWriter, _ *http.Request) {
 	lib := s.lib.Load()
 	list := make([]*project, len(lib.order))
@@ -581,7 +609,7 @@ func (s *server) handleHome(w http.ResponseWriter, _ *http.Request) {
 func (s *server) handleProjectRedirect(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("project")
 	if s.lib.Load().projects[slug] == nil {
-		http.NotFound(w, r)
+		s.handleNotFound(w, r)
 		return
 	}
 	http.Redirect(w, r, "/"+url.PathEscape(slug)+"/", http.StatusMovedPermanently)
@@ -590,7 +618,7 @@ func (s *server) handleProjectRedirect(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleProjectIndex(w http.ResponseWriter, r *http.Request) {
 	p := s.lib.Load().projects[r.PathValue("project")]
 	if p == nil {
-		http.NotFound(w, r)
+		s.handleNotFound(w, r)
 		return
 	}
 	// The newest chapter group is the last one in reading order; the index
@@ -617,13 +645,13 @@ func (s *server) handleProjectIndex(w http.ResponseWriter, r *http.Request) {
 func (s *server) handlePage(w http.ResponseWriter, r *http.Request) {
 	p := s.lib.Load().projects[r.PathValue("project")]
 	if p == nil {
-		http.NotFound(w, r)
+		s.handleNotFound(w, r)
 		return
 	}
 	folder := r.PathValue("folder")
 	name := r.PathValue("name")
 	if !safeSegment(folder) || !safeSegment(name) {
-		http.NotFound(w, r)
+		s.handleNotFound(w, r)
 		return
 	}
 
@@ -633,12 +661,12 @@ func (s *server) handlePage(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(p.BaseDir, folder, name+p.FileExt)
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil || !strings.HasPrefix(resolved, p.BaseDir+string(os.PathSeparator)) {
-		http.NotFound(w, r)
+		s.handleNotFound(w, r)
 		return
 	}
 	raw, err := os.ReadFile(resolved)
 	if err != nil {
-		http.NotFound(w, r)
+		s.handleNotFound(w, r)
 		return
 	}
 	src := hardBreakAll(escapeBoardQuotes(raw))
@@ -730,6 +758,9 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /{project}", s.handleProjectRedirect)
 	mux.HandleFunc("GET /{project}/{$}", s.handleProjectIndex)
 	mux.HandleFunc("GET /{project}/{folder}/{name}", s.handlePage)
+	// Catch-all for any other GET path (extra segments, unknown files):
+	// the least-specific pattern, so the routes above still win.
+	mux.HandleFunc("GET /", s.handleNotFound)
 	return mux
 }
 
